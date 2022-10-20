@@ -1,0 +1,316 @@
+# Postgresql-Master-Slave-Replication
+
+I have configured the master-slave environment of PostgreSQL13, by running the below commands:
+
+Create test network
+docker network create --subnet=172.18.0.0/24 dockernetwork
+11a2e3687a1b5a176ce0435776a0b336b438e48d3e1bca1f05b75d45c108ec69
+
+docker network ls
+NETWORK ID     NAME            DRIVER    SCOPE
+05c627c6edae   bridge          bridge    local
+11a2e3687a1b   dockernetwork   bridge    local
+ae7e3bcaea8d   host            host      local
+29dbb342831d   none            null      local
+
+docker inspect dockernetwork | grep Subnet
+                    "Subnet": "172.18.0.0/24"
+
+docker pull postgres
+Using default tag: latest
+latest: Pulling from library/postgres
+bd159e379b3b: Pull complete
+b955aac8d5e0: Pull complete
+922fe4565b9a: Pull complete
+c39aa91943e9: Pull complete
+59e6d12f4c90: Pull complete
+d058e68b8750: Pull complete
+03549096a058: Pull complete
+c941aeed5670: Pull complete
+de6ada71681e: Pull complete
+05fe2d19a511: Pull complete
+4d05d65606f6: Pull complete
+da6c2869b374: Pull complete
+57577a098de9: Pull complete
+Digest: sha256:640fa552e4f0e71f2bd369ad615779385442f7d447d1600f8f2c385b51edb336
+Status: Downloaded newer image for postgres:latest
+docker.io/library/postgres:latest
+
+
+docker images
+REPOSITORY                   TAG       IMAGE ID       CREATED         SIZE
+postgres                     latest    e270a11b9c8a   24 hours ago    376MB
+
+mkdir -p /data/psql/master
+mkdir -p /data/psql/slave
+mkdir -p /data/psql/repl
+
+id
+uid=0(root) gid=0(root) groups=0(root),108(kvm),135(libvirt),998(docker)
+
+chown 0:0 /data/psql/master
+chown 0:0 /data/psql/slave
+chown 0:0 /data/psql/repl
+
+docker run -d \
+--network dockernetwork --ip 172.18.0.101 -p 5432:5432 \
+--name master -h master \
+-e "POSTGRES_DB=postgres" \
+-e "POSTGRES_USER=postgres" \
+-e "POSTGRES_PASSWORD=postgres" \
+-v /data/psql/master:/var/lib/postgresql/data \
+postgres
+
+docker ps
+CONTAINER ID   IMAGE      COMMAND                  CREATED         STATUS         PORTS                                       NAMES
+df40777ebcda   postgres   "docker-entrypoint.s…"   4 seconds ago   Up 3 seconds   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp   master
+docker ps -a -f network=dockernetwork --format "table {{.Names}}\t{{.Image}}\t{{.RunningFor}}\t{{.Status}}\t{{.Networks}}\t{{.Ports}}"
+NAMES     IMAGE      CREATED          STATUS          NETWORKS        PORTS
+master    postgres   16 seconds ago   Up 15 seconds   dockernetwork   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp
+
+docker exec -it master bash
+root@master:/# psql -U postgres
+psql (14.5 (Debian 14.5-1.pgdg110+1))
+Type "help" for help.
+
+(Create user rules)
+postgres=# CREATE ROLE repuser WITH LOGIN REPLICATION CONNECTION LIMIT 5 PASSWORD '123456';   ERROR:  role "repuser" already exists
+
+(View rules)
+postgres=# \du
+                                   List of roles
+ Role name |                         Attributes                         | Member of
+-----------+------------------------------------------------------------+-----------
+ postgres  | Superuser, Create role, Create DB, Replication, Bypass RLS | {}
+ repuser   | Replication                                               +| {}
+           | 5 connections                                              |
+
+(Modify the master configuration file)
+root@ubuntu:/home/indianrenters# cd /data/psql/master
+root@ubuntu:/data/psql/master# echo "host replication repuser 172.18.0.102/24 md5" >> pg_hba.conf
+root@ubuntu:/data/psql/master# ls
+base    pg_commit_ts  pg_hba.conf    pg_logical    pg_notify    pg_serial     pg_stat      pg_subtrans  pg_twophase  pg_wal   postgresql.auto.conf  postmaster.opts
+global  pg_dynshmem   pg_ident.conf  pg_multixact  pg_replslot  pg_snapshots  pg_stat_tmp  pg_tblspc    PG_VERSION   pg_xact  postgresql.conf       postmaster.pid
+
+(Modify the postgresql.conf configuration file, find the following lines, uncomment and modify the configuration)
+archive_mode = on                # Enable Archive Mode
+archive_command = '/bin/date'    # Set archiving behavior
+# The sum of the number of concurrent connections from the slave to the host
+max_wal_senders = 10            
+# Specifies that if the backup server needs to obtain log segment files for stream replication, pg_ The minimum size of past log file segments that can be retained in the wal directory    
+wal_keep_size = 16        
+# Specify a list of backup servers that support synchronous replication
+synchronous_standby_names = '*'
+(Restart the master container)
+docker exec -it -u postgres master pg_ctl stop
+waiting for server to shut down....
+docker start master
+
+docker ps
+CONTAINER ID   IMAGE      COMMAND                  CREATED         STATUS         PORTS                                       NAMES
+df40777ebcda   postgres   "docker-entrypoint.s…"   6 minutes ago   Up 4 seconds   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp   master
+(Create a slave container)
+docker run -d \
+ --network dockernetwork --ip 172.18.0.102 -p 5433:5432 \
+ --name slave -h slave \
+ -e "POSTGRES_DB=postgres" \
+ -e "POSTGRES_USER=postgres" \
+ -e "POSTGRES_PASSWORD=postgres" \
+ -v /data/psql/slave:/var/lib/postgresql/data \
+ -v /data/psql/repl:/var/lib/postgresql/repl \
+ postgres
+290cabd917f374583eb9d3792389e77e78fd927d70dbe19dea53dc1670535390
+
+docker ps
+CONTAINER ID   IMAGE      COMMAND                  CREATED         STATUS          PORTS                                       NAMES
+290cabd917f3   postgres   "docker-entrypoint.s…"   4 seconds ago   Up 2 seconds    0.0.0.0:5433->5432/tcp, :::5433->5432/tcp   slave
+df40777ebcda   postgres   "docker-entrypoint.s…"   7 minutes ago   Up 15 seconds   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp   master
+
+ docker ps -a -f network=dockernetwork --format "table {{.Names}}\t{{.Image}}\t{{.RunningFor}}\t{{.Status}}\t{{.Networks}}\t{{.Ports}}"
+NAMES     IMAGE      CREATED          STATUS          NETWORKS        PORTS
+slave     postgres   12 seconds ago   Up 11 seconds   dockernetwork   0.0.0.0:5433->5432/tcp, :::5433->5432/tcp
+master    postgres   7 minutes ago    Up 24 seconds   dockernetwork   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp
+
+docker exec -it slave /bin/bash
+root@slave:~# pg_basebackup -R -D /var/lib/postgresql/repl -Fp -Xs -v -P -h 172.18.0.101 -p 5432 -U repuser
+Password:
+pg_basebackup: initiating base backup, waiting for checkpoint to complete
+pg_basebackup: checkpoint completed
+pg_basebackup: write-ahead log start point: 0/3000028 on timeline 1
+pg_basebackup: starting background WAL receiver
+pg_basebackup: created temporary replication slot "pg_basebackup_54"
+26312/26312 kB (100%), 1/1 tablespace                                        
+pg_basebackup: write-ahead log end point: 0/3000100
+pg_basebackup: waiting for background process to finish streaming ...
+pg_basebackup: syncing data to disk ...
+pg_basebackup: renaming backup_manifest.tmp to backup_manifest
+pg_basebackup: base backup completed
+root@slave:~# exit
+exit
+Delete container
+docker rm -f slave
+Delete the original folder and rename repl to slave
+cd /data/psql/
+rm -rf slave
+mv repl slave
+cd /data/psql/slave
+
+cat postgresql.auto.conf
+# Do not edit this file manually!
+# It will be overwritten by the ALTER SYSTEM command.
+primary_conninfo = 'user=repuser password=123456 channel_binding=prefer host=172.18.0.101 port=5432 sslmode=prefer sslcompression=0 sslsni=1 ssl_min_protocol_version=TLSv1.2 gssencmode=prefer krbsrvname=postgres target_session_attrs=any'
+Rebuild the slave container:
+docker run -d \
+--network dockernetwork --ip 172.18.0.102 -p 5433:5432 \
+--name slave -h slave \
+-e "POSTGRES_DB=postgres" \
+-e "POSTGRES_USER=postgres" \
+-e "POSTGRES_PASSWORD=postgres" \
+-v /data/psql/slave:/var/lib/postgresql/data \
+postgres
+a9105817a3fa0293f944585a3c249dc352308e171f8d71629e83786c29f94804
+
+docker ps
+CONTAINER ID   IMAGE      COMMAND                  CREATED          STATUS          PORTS                                       NAMES
+a9105817a3fa   postgres   "docker-entrypoint.s…"   4 seconds ago    Up 3 seconds    0.0.0.0:5433->5432/tcp, :::5433->5432/tcp   slave
+df40777ebcda   postgres   "docker-entrypoint.s…"   17 minutes ago   Up 11 minutes   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp   master
+
+docker ps -a -f network=dockernetwork --format "table {{.Names}}\t{{.Image}}\t{{.RunningFor}}\t{{.Status}}\t{{.Networks}}\t{{.Ports}}"
+NAMES     IMAGE      CREATED          STATUS          NETWORKS        PORTS
+slave     postgres   13 seconds ago   Up 12 seconds   dockernetwork   0.0.0.0:5433->5432/tcp, :::5433->5432/tcp
+master    postgres   17 minutes ago   Up 11 minutes   dockernetwork   0.0.0.0:5432->5432/tcp, :::5432->5432/tcp
+View master-slave replication information
+ps -aux | grep postgres
+systemd+   14314  0.0  0.3 213332 27040 ?        Ss   14:34   0:00 postgres
+systemd+   14386  0.0  0.1 213452  8260 ?        Ss   14:34   0:00 postgres: checkpointer
+systemd+   14387  0.0  0.0 213332  5928 ?        Ss   14:34   0:00 postgres: background writer
+systemd+   14388  0.0  0.1 213332 10188 ?        Ss   14:34   0:00 postgres: walwriter
+systemd+   14389  0.0  0.1 213868  8648 ?        Ss   14:34   0:00 postgres: autovacuum launcher
+systemd+   14390  0.0  0.0 213332  6328 ?        Ss   14:34   0:00 postgres: archiver last was 000000010000000000000003.00000028.backup
+systemd+   14391  0.0  0.0  67924  4820 ?        Ss   14:34   0:00 postgres: stats collector
+systemd+   14392  0.0  0.0 213768  6656 ?        Ss   14:34   0:00 postgres: logical replication launcher
+systemd+   15010  0.3  0.3 213332 26860 ?        Ss   14:45   0:00 postgres
+systemd+   15081  0.1  0.0 213468  6184 ?        Ss   14:45   0:00 postgres: startup recovering 000000010000000000000004
+systemd+   15082  0.0  0.0 213332  4000 ?        Ss   14:45   0:00 postgres: checkpointer
+systemd+   15083  0.0  0.0 213332  4000 ?        Ss   14:45   0:00 postgres: background writer
+systemd+   15084  0.0  0.0  67924  4868 ?        Ss   14:45   0:00 postgres: stats collector
+systemd+   15085  0.2  0.1 213728  9908 ?        Ss   14:45   0:00 postgres: walreceiver streaming 0/4000060
+systemd+   15086  0.0  0.1 214004 10336 ?        Ss   14:45   0:00 postgres: walsender repuser 172.18.0.102(60418) streaming 0/4000060
+root       15115  0.0  0.0   9040   656 pts/1    S+   14:45   0:00 grep --color=auto postgres
+Verify master-slave configuration
+docker exec -it master bash
+root@master:/# psql -U postgres
+psql (14.5 (Debian 14.5-1.pgdg110+1))
+Type "help" for help.
+
+Query replication information
+postgres=# select * from pg_stat_replication;
+ pid | usesysid | usename | application_name | client_addr  | client_hostname | client_port |         backend_start         | backend_xmin |   state   | sent_lsn  | write_lsn |
+ flush_lsn | replay_lsn | write_lag | flush_lag | replay_lag | sync_priority | sync_state |          reply_time          
+-----+----------+---------+------------------+--------------+-----------------+-------------+-------------------------------+--------------+-----------+-----------+-----------+
+-----------+------------+-----------+-----------+------------+---------------+------------+-------------------------------
+  63 |    16384 | repuser | walreceiver      | 172.18.0.102 |                 |       60418 | 2022-10-06 09:15:05.429679+00 |              | streaming | 0/4000148 | 0/4000148 |
+ 0/4000148 | 0/4000148  |           |           |            |             1 | sync       | 2022-10-06 09:16:58.716518+00
+(1 row)
+
+Create test database
+postgres=# CREATE DATABASE test;
+CREATE DATABASE
+
+View all databases
+postgres=# \list
+                                 List of databases
+   Name    |  Owner   | Encoding |  Collate   |   Ctype    |   Access privileges  
+-----------+----------+----------+------------+------------+-----------------------
+ postgres  | postgres | UTF8     | en_US.utf8 | en_US.utf8 |
+ template0 | postgres | UTF8     | en_US.utf8 | en_US.utf8 | =c/postgres          +
+           |          |          |            |            | postgres=CTc/postgres
+ template1 | postgres | UTF8     | en_US.utf8 | en_US.utf8 | =c/postgres          +
+           |          |          |            |            | postgres=CTc/postgres
+ test      | postgres | UTF8     | en_US.utf8 | en_US.utf8 |
+(4 rows)
+
+Switch database
+postgres=# \c test
+You are now connected to database "test" as user "postgres".
+Create test table
+test=# CREATE TABLE test (
+  "id" int4 NOT NULL,
+  "value" varchar(255),
+  PRIMARY KEY ("id")
+);
+CREATE TABLE
+
+View created tables
+test=# \dt
+        List of relations
+ Schema | Name | Type  |  Owner  
+--------+------+-------+----------
+ public | test | table | postgres
+(1 row)
+
+Insert data into the table
+test=# insert into test SELECT generate_series(1,10) AS id, md5(random()::text) AS descr;
+INSERT 0 10
+test=# select * from test;
+ id |              value              
+----+----------------------------------
+  1 | 8310e29213cc521b2990d8f99fb11627
+  2 | d4f49e5e941badcbe49875bc0bdf256c
+  3 | d7a377ce6bb5e0de26768ed72a7e16b8
+  4 | 48e7452c71f2e1f57f1bfa1223b63281
+  5 | f3544ad9890b4d9fa28f39f7d7c63f55
+  6 | e318c7feb2e7aae2fce2eaf711406642
+  7 | db51d34f34b9320a91ffb5d03f50a58f
+  8 | a983f15ce1c5025aef6ec3ace19eecba
+  9 | 291e5f29297fe97bdd0309ac037385f9
+ 10 | ff9ed644977adbd709391048688950eb
+(10 rows)
+=========================================================================================================
+Slave view data
+docker exec -it slave bash
+root@slave:/# psql -U postgres
+psql (14.5 (Debian 14.5-1.pgdg110+1))
+Type "help" for help.
+
+
+postgres=# \du
+                                   List of roles
+ Role name |                         Attributes                         | Member of
+-----------+------------------------------------------------------------+-----------
+ postgres  | Superuser, Create role, Create DB, Replication, Bypass RLS | {}
+ repuser   | Replication                                               +| {}
+           | 5 connections                                              |
+
+postgres=# \c
+You are now connected to database "postgres" as user "postgres".
+
+postgres-# \l
+                                 List of databases
+   Name    |  Owner   | Encoding |  Collate   |   Ctype    |   Access privileges  
+-----------+----------+----------+------------+------------+-----------------------
+ postgres  | postgres | UTF8     | en_US.utf8 | en_US.utf8 |
+ template0 | postgres | UTF8     | en_US.utf8 | en_US.utf8 | =c/postgres          +
+           |          |          |            |            | postgres=CTc/postgres
+ template1 | postgres | UTF8     | en_US.utf8 | en_US.utf8 | =c/postgres          +
+           |          |          |            |            | postgres=CTc/postgres
+ test      | postgres | UTF8     | en_US.utf8 | en_US.utf8 |
+(4 rows)
+
+postgres-# \c test
+You are now connected to database "test" as user "postgres".
+test=# select * from test;
+ id |              value              
+----+----------------------------------
+  1 | 8310e29213cc521b2990d8f99fb11627
+  2 | d4f49e5e941badcbe49875bc0bdf256c
+  3 | d7a377ce6bb5e0de26768ed72a7e16b8
+  4 | 48e7452c71f2e1f57f1bfa1223b63281
+  5 | f3544ad9890b4d9fa28f39f7d7c63f55
+  6 | e318c7feb2e7aae2fce2eaf711406642
+  7 | db51d34f34b9320a91ffb5d03f50a58f
+  8 | a983f15ce1c5025aef6ec3ace19eecba
+  9 | 291e5f29297fe97bdd0309ac037385f9
+ 10 | ff9ed644977adbd709391048688950eb
+(10 rows)
+
